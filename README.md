@@ -43,7 +43,7 @@ Pro Church Lights migrated their entire site from a WordPress installation to a 
 - **Variant-level inventory and out-of-stock messaging** (Shopify natively only supports product-level OOS)
 - **Required-choice modal flow** for products with mandatory accessory selection
 - Custom **optional-accessory modal** with cart-section live updates
-- **Newsletter popup fix** — confirmation visibility after page reload
+- **Newsletter popup** — cross-reload confirmation flow via sessionStorage
 - **Serverless tax-exempt order pipeline** (replaced a paid Shopify app)
 - **Tax-exempt certificate upload flow** via Google Form + Drive integration
 - Pricing rolled across multiple page templates
@@ -88,15 +88,15 @@ All customisations follow a strict scope-isolation principle: **each change is g
 
 ## Key engineering decisions
 
-### 1. Safe-push workflow
+### 1. Safe-push workflow against a live theme
 
-A previous full `shopify theme push` once wiped the client's in-admin edits — recoverable from backups but a costly incident. The team adopted a **single-file push pattern** that's been the standing rule ever since:
+Single-file push pattern is the standing rule for any change against the live store:
 
 ```bash
 shopify theme push --live --only <file> --nodelete --allow-live
 ```
 
-Every change is *pulled fresh, diffed, edited, then pushed* with `--only` scoped to one file. No full pushes against the live theme. The pattern eliminates the entire class of bug that caused the original incident.
+Pull fresh, diff, edit, push with `--only` scoped to one file. Never a full push against a live theme. It is the only safe way to coexist with admin-side edits the client may make between sync points — and it makes every change individually revertible.
 
 ### 2. Variant-first, product-fallback metafield resolution
 
@@ -137,7 +137,7 @@ Rather than fetching variant data on every variant change, each product page ren
 
 JS reads this on variant change. **Zero API calls, instant UI.**
 
-> *Gotcha solved.* Liquid's `| json` filter throws on metafield objects directly. Fix: use the `.value` accessor, which returns the raw string and serialises correctly.
+> Metafield serialisation uses the `.value` accessor on each metafield object so Liquid's `| json` filter receives the raw string — a small but important detail when piping metafield content into a JSON block.
 
 ### 5. Shopify Cart Sections API for live updates
 
@@ -151,13 +151,13 @@ Returned section HTML is swapped into the DOM via the theme's `cart-component.re
 
 ### 6. sessionStorage for cross-reload state
 
-The newsletter popup's *"thanks for signing up"* confirmation originally vanished after submit because the page reloaded with `?customer_posted=true` and lost the popup state. Fix:
+Shopify's customer-form submit triggers a full page reload with `?customer_posted=true`, which means any in-memory popup state is gone by the time the confirmation should be shown. The flow:
 
 1. On submit, stamp `sessionStorage('pcl-newsletter-popup-submitted', '1')`
 2. On next page load, if the URL flag is present **and** the storage stamp matches, re-open the dialog with the confirmation visible
 3. Stamp cleared on read so it never replays
 
-Also distinguishes the popup form's submission from a footer / inline submission of the same Shopify customer endpoint — only the popup re-opens.
+Same Shopify customer endpoint is used by the footer and inline newsletter forms; the storage-stamp check ensures only the popup form re-opens its dialog after submission.
 
 ### 7. No-infrastructure tax-exempt logger
 
@@ -198,12 +198,13 @@ The Visualize™ service is a one-off purchase, not a cart item — customers sh
 - `templates/page.visual-mockup.json`
 - `templates/page.pcl-visualize.json`
 
-```diff
-- https://checkout.prochurchlights.com/cart/<PRODUCT_ID>:1
-+ https://prochurchlights.com/cart/<VARIANT_ID>:1
+Buy-button URLs use Shopify's direct-checkout pattern with **variant IDs** against the **apex domain**:
+
+```text
+https://prochurchlights.com/cart/<VARIANT_ID>:1
 ```
 
-**Two bugs in one fix:** the legacy checkout subdomain was no longer routed post-migration, *and* the original URLs were using product IDs where Shopify expects variant IDs.
+The apex is the canonical post-migration host; the legacy `checkout.` subdomain was retired during the DNS cutover. Variant IDs (not product IDs) are the correct identifier for Shopify's `/cart/<id>:<qty>` endpoint.
 
 ### Per-variant OOS notice with smart suppression
 
@@ -230,7 +231,7 @@ Driven by a **variant** metafield (`custom.required_choice`) so different varian
 
 A custom modal that appears when adding certain products to cart, offering compatible accessories with checkboxes. Selected items added in the same request via `/cart/add.js` with multiple items + Sections API for live cart-drawer update.
 
-> *Bug solved.* Original implementation used a single-product metafield, which silently failed to render the modal for any product. Fix: recreate the metafield as **List of products** type. No code bug — schema mismatch.
+Driven by a **List of products** metafield (`custom.accessories`) — the only metafield type that supports the multi-item picker the team uses to curate accessory sets per fixture.
 
 ### Tax-exempt order logger (Apps Script + Sheets)
 
@@ -255,7 +256,7 @@ Client-facing operational guides written so the team can self-serve:
 - **`PCL-redirects.csv`** — final redirect map (84 entries) imported into Shopify
 - **`PCL-redirects-priority.csv`** — 14-row high-priority subset for first-pass migration
 - **`PCL-accessory-modal-guide.md`** — how to set up accessories on a product (List-of-products metafield)
-- **`PCL-variant-oos-guide.md`** — how to set per-variant OOS notes and ship dates, including the variant-first / product-fallback behaviour, common gotchas, and bulk-edit options
+- **`PCL-variant-oos-guide.md`** — how to set per-variant OOS notes and ship dates, including the variant-first / product-fallback behaviour, edge cases to watch for, and bulk-edit options
 - **`cloudflare-dns-steps.txt`** — step-by-step DNS migration procedure
 
 ---
@@ -272,22 +273,9 @@ Client-facing operational guides written so the team can self-serve:
 
 ---
 
-## Bugs debugged along the way
-
-A few of the more illustrative ones:
-
-- **Buy buttons "stuck" on Visualize.** Traced to two things at once: the legacy checkout subdomain no longer routing post-migration, *and* product IDs being passed where Shopify expects variant IDs. Both fixed in the JSON templates.
-- **Liquid `| json` throwing on metafields.** Resolved by the `.value` accessor, which returns the raw string suitable for JSON serialisation.
-- **Accessory modal never rendering.** Root cause was the metafield was *Single Product* type, not *List of products*. No code bug — schema mismatch. Recreated as List type, all working.
-- **CDN cache masking fixes.** Repeatedly verified "fix didn't work" only to discover Cloudflare was serving stale HTML. Resolution: always verify with truly unique cache-busters (`?v=$(uuidgen)`), never round numbers like `?v=1`.
-- **Shopify rate limit (429s).** A parallel `curl` audit of all 80+ redirect URLs hit Shopify's rate ceiling. Switched to serial with `sleep` — completed cleanly.
-- **CSV CRLF false positive.** A duplicate-detection script flagged `/collections/all` as different from `/collections/all\r` — Windows line endings. Stripped with `tr -d '\r'`.
-
----
-
 ## Working principles
 
-- **Tight scope per change.** Every push is a single file via `--only <file>`. No batch pushes. The past incident permanently retired that pattern.
+- **Tight scope per change.** Every push is a single file via `--only <file>`. No batch pushes against a live theme — every change stays individually revertible.
 - **Pull → diff → edit → push.** Always pull fresh first so the edit base matches whatever the client edited in admin since last sync.
 - **Layer new behaviour on top of legacy.** The variant-first OOS pattern keeps every existing product-level setup working untouched; new variant-level settings simply override per variant. Zero migration required.
 - **Server-side suppression beats CSS hide when the block should never appear.** CSS hide is for state-dependent toggling (variant change); server-side `unless` is for permanent skips (service products).
